@@ -1,0 +1,42 @@
+{
+  "schema_version": 1,
+  "current_feature": "feat-002-tool-call-validation",
+  "features": [
+    {
+      "id": "feat-001-fastapi-skeleton",
+      "title": "FastAPI skeleton server",
+      "status": "done",
+      "acceptance": [
+        "FastAPI app runs on http://localhost:8080",
+        "GET /health returns 200 with status",
+        "POST /v1/complete accepts chat messages and returns response"
+      ],
+      "implementation": ["server.py"],
+      "tests": ["test_health.py", "test_complete.py"]
+    },
+    {
+      "id": "feat-002-tool-call-validation",
+      "title": "Tool call JSON validation and repair",
+      "status": "in_progress",
+      "acceptance": [
+        "Broken JSON tool calls are detected and repaired",
+        "Closing quotes are restored for truncated arguments",
+        "Malformed {" tokens are cleaned from arguments"
+      ],
+      "implementation": ["server.py", "tool_validator.py"],
+      "tests": ["test_tool_repair.py"]
+    },
+    {
+      "id": "feat-003-react-frontend",
+      "title": "React frontend for chat interaction",
+      "status": "planned",
+      "acceptance": [
+        "Frontend renders at http://localhost:3000",
+        "User can send messages to /v1/complete",
+        "Tool calls are displayed and can be executed"
+      ],
+      "implementation": ["frontend/", "src/"],
+      "tests": ["frontend-test/"]
+    }
+  ]
+}
