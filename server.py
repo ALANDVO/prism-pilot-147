@@ -27,55 +27,40 @@ class ToolCall(BaseModel):
     """Represents a single tool call from the model."""
     name: str = Field(..., description="Tool/function name")
     arguments: Dict[str, Any] = Field(
-        ..., description="Tool call arguments as JSON object"
-    )
+        ..., description="Tool call arguments as JSON object")
 
 
 class Choice(BaseModel):
     """A single choice in the completion response."""
     index: int = Field(0, description="Choice index")
-    message: Dict[str, Any] = Field(
-        ..., description="Message content, may include tool calls"
-    )
-    finish_reason: Optional[str] = Field(
-        None, description="Why generation stopped"
-    )
+    message: "Message" = Field(...)
+
+
+class Message(BaseModel):
+    """A message in the chat."""
+    role: str = Field(..., description="Role of the message sender")
+    content: str = Field("", description="Content of the message")
 
 
 class ChatCompletionRequest(BaseModel):
     """Request body for chat completion."""
-    messages: List[Dict[str, str]] = Field(
-        ..., description="Conversation messages"
-    )
-    temperature: float = Field(1.0, ge=0.0, le=2.0)
-    max_tokens: Optional[int] = Field(None, ge=1)
-    tool_calls: Optional[List[ToolCall]] = Field(
-        None, description="Tool/function calls to execute"
+    messages: List[Message] = Field(..., description="Chat messages")
+    temperature: float = Field(0.7, description="Sampling temperature")
+    tool_calls: List[ToolCall] = Field(
+        default_factory=list, description="Tool calls from the model"
     )
 
 
 class ChatCompletionChoice(BaseModel):
     index: int = Field(0, description="Choice index")
-    message: Dict[str, str] = Field(
-        ..., description="Response message"
-    )
+    message: Message = Field(...)
     finish_reason: str = Field("stop", description="Why generation stopped")
 
 
 class ChatCompletionResponse(BaseModel):
     """Response body for chat completion."""
-    id: str = Field(
-        ..., description="Unique response identifier"
-    )
-    object: str = Field(
-        "chat.completion", description="Object type"
-    )
-    created: int = Field(
-        ..., description="Unix timestamp"
-    )
-    choices: List[ChatCompletionChoice] = Field(
-        default_factory=list, description="Choices list"
-    )
+    object: str = Field("chat.completion", description="Object type")
+    choices: List[ChatCompletionChoice] = Field(..., description="Choices")
 
 
 # --- JSON Repair for Broken Tool Calls ---
@@ -85,32 +70,25 @@ def repair_tool_call_json(raw_text: str) -> Optional[Dict[str, Any]]:
     Repair broken JSON that arises from tool call arguments
     where quotes are truncated or malformed.
 
-    Handles cases like:
+    Handles cases like the mistral5 issue:
     - Truncated closing quotes: {"command": "python3 -m py_compile ../crear_excel.py && echo 'syntax OK', "wait": "20}
     - Collapsed to {"} or {" }
-    - Stripped key/value pairs
+    - Stripped key/value pairs (entire first key/value gone)
+    - Extra/unbalanced markers
     """
     if not raw_text:
         return None
 
     text = raw_text.strip()
 
-    # Remove leading/trailing enum markers like `eliminen` that can get embedded
-    # Only strip non-JSON prefix text, preserve JSON structure
+    # Remove leading non-JSON text (like "eliminen" markers that can get embedded)
     text = re.sub(r"^[^{]*", "", text)
 
     # Handle case where it collapses to {"} or {" }
     if text == "{}" or text == '{}':
         return None
-
-    # Handle case where it's just {" }
-    if re.match(r"^\{\s*\}$", text) or re.match(r"^\{\s*\"\}$", text):
+    if re.match(r"^\\{\\s*\\}$", text) or re.match(r"^\\{\\s*\"\\}$", text):
         return None
-
-    # Try to find and repair truncated quotes
-    # Pattern: key}: missing closing quote, followed by more content
-    # Example: "wait": "20}  ->  "wait": "20"
-    # Strategy: locate the last complete key-value pair and trim after it
 
     # Attempt to parse as-is first
     try:
@@ -120,37 +98,30 @@ def repair_tool_call_json(raw_text: str) -> Optional[Dict[str, Any]]:
     except (json.JSONDecodeError, ValueError):
         pass
 
-    # Repair strategy: find balanced braces and extract the innermost valid JSON
-    # Remove any leading non-JSON text (like "eliminen" markers)
-    cleaned = re.sub(r"^[^{]*", "", text)
-    cleaned = re.sub(r"[^}]*$", "", cleaned)
-
-    # Try to find a valid JSON object within
     # Strategy: try progressively smaller substrings from the end
-    for start in range(len(cleaned)):
-        for end in range(len(cleaned), start, -1):
-            candidate = cleaned[start:end].strip()
-            if not candidate:
-                continue
-            # Must start with { and end with }
-            if not candidate.startswith("{"):
-                continue
-            if not candidate.endswith("}"):
-                continue
-            try:
-                parsed = json.loads(candidate)
-                if isinstance(parsed, dict) and "name" in parsed:
-                    return parsed
-            except (json.JSONDecodeError, ValueError):
-                continue
+    # to find a valid JSON object with "name"
+    for end in range(len(text), 0, -1):
+        candidate = text[:end].strip()
+        if not candidate:
+            continue
+        if not candidate.startswith("{"):
+            continue
+        if not candidate.endswith("}"):
+            continue
+        try:
+            parsed = json.loads(candidate)
+            if isinstance(parsed, dict) and "name" in parsed:
+                return parsed
+        except (json.JSONDecodeError, ValueError):
+            continue
 
     # Last resort: try to extract a {"name": "..."} pattern
     match = re.search(r'"name"\s*:\s*"([^"]+)"', text)
     if match:
         name = match.group(1)
+        result = {"name": name}
         # Try to extract arguments too
         args_match = re.search(r'"arguments"\s*:\s*(\{[\s\S]*?\})', text)
-        result = {"name": name}
         if args_match:
             try:
                 args = json.loads(args_match.group(1))
@@ -197,59 +168,21 @@ async def complete(request: ChatCompletionRequest):
                             arguments=repaired,
                         )
                     )
-                # If repair fails, we still include the call
-                # but with empty arguments to avoid broken JSON
 
-        # Build a simple response
-        # In a real implementation, this would invoke the model
-        response_id = f"chatcmpl-{id(request)}"
-        created = int(__import__("time").time())
-
-        # Construct the choice message
-        if repaired_calls:
-            tool_message = {
-                "role": "tool",
-                "content": None,
-                "tool_calls": [
-                    {
-                        "id": f"call_{i}",
-                        "type": "function",
-                        "function": {
-                            "name": call.name,
-                            "arguments": json.dumps(
-                                call.arguments, ensure_ascii=False
-                            ),
-                        },
-                    }
-                    for i, call in enumerate(repaired_calls)
-                ],
-            }
-            message_content = ""
-        else:
-            tool_message = {}
-            message_content = "Request processed successfully. No model output generated."
-
+        # Build response
         choice = ChatCompletionChoice(
             index=0,
-            message={
-                "role": "assistant",
-                "content": message_content,
-            },
+            message=Message(
+                role="assistant",
+                content="",
+            ),
             finish_reason="stop",
         )
 
-        # If there were tool calls, add a tool message
-        if repaired_calls:
-            choice.message["tool_calls"] = repaired_calls
-
-        response = ChatCompletionResponse(
-            id=response_id,
+        return ChatCompletionResponse(
             object="chat.completion",
-            created=created,
             choices=[choice],
         )
-
-        return response
 
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
@@ -258,9 +191,4 @@ async def complete(request: ChatCompletionRequest):
 # --- Main ---
 
 if __name__ == "__main__":
-    uvicorn.run(
-        "server:app",
-        host="0.0.0.0",
-        port=8080,
-        reload=False,
-    )
+    uvicorn.run(app, host="0.0.0.0", port=8080)
